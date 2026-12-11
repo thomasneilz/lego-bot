@@ -16,6 +16,8 @@ Variables d'environnement :
   MIN_DISCOUNT      remise minimum en %, défaut 30
   RETIRE_WINDOW     fenêtre de retraite en jours, défaut 183 (6 mois)
   FEEDS             liste de flux séparés par des virgules (optionnel)
+  BRICKECONOMY      1 (défaut) = scores Collector/Investor dans les alertes, 0 = désactivé
+  BRICKECONOMY_KEY  clé API BrickEconomy (optionnel) : ajoute la valeur neuf du set
 
 Usage :
   python bot.py              # un passage (c'est ce que lance GitHub Actions)
@@ -219,6 +221,79 @@ def esc(t):
     return html.escape(str(t), quote=False)
 
 
+# ---------- BrickEconomy : scores Collector / Investor + valeur ----------
+# Les scores sont lus sur la page publique du set. La valeur et la date de retraite
+# viennent de l'API officielle si BRICKECONOMY_KEY est défini (100 requêtes/jour).
+# Si BrickEconomy bloque ou change sa page, l'alerte part quand même, avec le lien.
+
+BE_KEY = os.getenv("BRICKECONOMY_KEY", "")
+_be_cache = {}
+
+
+def be_link(num):
+    return f"https://www.brickeconomy.com/set/{num}-1/lego"
+
+
+def parse_be_scores(html_text):
+    """Renvoie {"Collector": (score, libellé), "Investor": (score, libellé)} trouvés dans la page."""
+    text = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", html_text)
+    text = html.unescape(re.sub(r"<[^>]+>", "\n", text))
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    out = {}
+    for i, line in enumerate(lines):
+        if line in ("Collector", "Investor") and i > 0 and line not in out:
+            m = re.fullmatch(r"(\d{1,3})\s*/\s*100", lines[i - 1])
+            if m:
+                label = lines[i + 1] if i + 1 < len(lines) and len(lines[i + 1]) < 40 else ""
+                out[line] = (int(m.group(1)), label)
+    return out
+
+
+def brickeconomy(num):
+    """Infos BrickEconomy d'un set (dict, éventuellement vide). Une seule requête par set et par passage."""
+    if num in _be_cache:
+        return _be_cache[num]
+    info = {}
+    if os.getenv("BRICKECONOMY", "1") == "1":
+        try:
+            info["scores"] = parse_be_scores(fetch(be_link(num)).decode("utf-8", "replace"))
+        except Exception as e:
+            print(f"[!] page BrickEconomy {num} : {e}", file=sys.stderr)
+    if BE_KEY:
+        try:
+            req = urllib.request.Request(
+                f"https://www.brickeconomy.com/api/v1/set/{num}-1?currency=EUR",
+                headers={"x-apikey": BE_KEY, "accept": "application/json", "User-Agent": "lego-deal-bot"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                d = json.loads(r.read())
+            d = d.get("data", d) if isinstance(d, dict) else {}
+            info["value"] = d.get("current_value_new")
+            info["retired_date"] = d.get("retired_date")
+        except Exception as e:
+            print(f"[!] API BrickEconomy {num} : {e}", file=sys.stderr)
+    _be_cache[num] = info
+    return info
+
+
+def be_lines(a):
+    info = brickeconomy(a["set"])
+    out = []
+    sc = info.get("scores") or {}
+    parts = []
+    for k, emoji in (("Collector", "🧑‍🎨"), ("Investor", "💼")):
+        if k in sc:
+            val, label = sc[k]
+            dot = "🟢" if val >= 70 else "🟡" if val >= 50 else "🔴"
+            parts.append(f"{emoji} {k} {dot} <b>{val}/100</b>" + (f" ({esc(label)})" if label else ""))
+    if parts:
+        out.append("📊 BrickEconomy : " + " · ".join(parts))
+    if info.get("value"):
+        v = float(info["value"])
+        extra = f" → {v - a['price']:+.0f} € vs ton prix" if a["cur"] == "EUR" else ""
+        out.append(f"   ↳ valeur neuf BrickEconomy : <b>€{v:.0f}</b>{extra}")
+    return out
+
+
 def format_alert(a):
     """Renvoie (texte HTML, lien du deal)."""
     sym = "£" if a["cur"] == "GBP" else "€"
@@ -246,6 +321,10 @@ def format_alert(a):
                              f" → revente immédiate {mv - a['price']:+.0f} € brut")
             else:
                 lines.append(f"📊 Valeur marché actuelle (scellé, Brickfact) : <b>€{mv:.0f}</b>")
+    try:
+        lines.extend(be_lines(a))
+    except Exception as e:                       # BrickEconomy ne doit jamais bloquer l'alerte
+        print(f"[!] BrickEconomy {a['set']} : {e}", file=sys.stderr)
     meta = " · ".join(x for x in [
         ("🏪 " + (esc(a["merchant"]) if a.get("merchant") else "Magasin non précisé")
          + (f" {FLAGS.get(a['country'], a['country'])}" if a.get("country") else "")),
@@ -254,7 +333,7 @@ def format_alert(a):
     if meta:
         lines.append(meta)
     lines.append(f"<i>{esc(a['title'])}</i>")
-    return "\n".join(lines), a["link"]
+    return "\n".join(lines), (a["link"], be_link(a["set"]))
 
 
 # ---------- Telegram ----------
@@ -271,8 +350,12 @@ def send(text, link=None):
     params = {"chat_id": os.environ["TELEGRAM_CHAT_ID"], "text": text, "parse_mode": "HTML",
               "disable_web_page_preview": "true"}
     if link:
-        params["reply_markup"] = json.dumps(
-            {"inline_keyboard": [[{"text": "🛒 Voir le deal", "url": link}]]})
+        deal, be = link if isinstance(link, tuple) else (link, None)
+        row = [{"text": "🛒 Voir le deal", "url": deal}] if deal else []
+        if be:
+            row.append({"text": "📊 BrickEconomy", "url": be})
+        if row:
+            params["reply_markup"] = json.dumps({"inline_keyboard": [row]})
     return tg("sendMessage", **params)
 
 
