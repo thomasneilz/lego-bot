@@ -18,6 +18,9 @@ Variables d'environnement :
   FEEDS             liste de flux séparés par des virgules (optionnel)
   BRICKECONOMY      1 (défaut) = scores Collector/Investor dans les alertes, 0 = désactivé
   BRICKECONOMY_KEY  clé API BrickEconomy (optionnel) : ajoute la valeur neuf du set
+  PROMOS            1 (défaut) = alertes « PROMO JOUETS » (offres des enseignes), 0 = désactivé
+  PROMO_FEEDS       flux à surveiller pour ces offres (défaut : groupe Jouets de Dealabs)
+  PROMO_DEPTS       départements acceptés pour les offres locales, défaut "17,41"
 
 Usage :
   python bot.py              # un passage (c'est ce que lance GitHub Actions)
@@ -116,7 +119,8 @@ def parse_feed(xml_bytes):
             m = re.search(r"(?:@|\bchez)\s+([A-Za-z0-9&'. -]{2,30})\s*$", title)
             merchant = m.group(1).strip() if m else None
         items.append({"id": guid, "title": title, "link": link, "price_attr": price_attr,
-                      "merchant": merchant})
+                      "merchant": merchant, "desc": item.findtext("description") or "",
+                      "pubdate": (item.findtext("pubDate") or "").strip()})
     return items
 
 
@@ -1016,6 +1020,158 @@ def collect(feed_files=None, watchlist=None, st=None):
     return results
 
 
+
+# ---------- Alertes « PROMO JOUETS » (offres générales des enseignes) ----------
+# Repère dans le groupe Jouets de Dealabs les opérations du type « 20 € offerts tous les 50 € »,
+# « 50 % en bon d'achat sur le rayon jouets », « 2 achetés = le 3e offert »…
+# Les promos locales ne passent que si elles concernent un département de PROMO_DEPTS.
+
+PROMO_FEEDS = [f.strip() for f in os.getenv(
+    "PROMO_FEEDS", "https://www.dealabs.com/rss/groupe/jouets").split(",") if f.strip()]
+PROMO_DEPTS = {d.strip() for d in os.getenv("PROMO_DEPTS", "17,41").split(",") if d.strip()}
+PROMO_MAX_AGE_DAYS = int(os.getenv("PROMO_MAX_AGE_DAYS", "3"))
+
+PROMO_RE = re.compile(
+    r"bons? d.achat|offerts? (?:tous les|par tranche|d[eè]s)|tous les \d+\s?€|par tranche"
+    r"|\d+\s?%\s+(?:en bon|remboursés?|cagnott|sur (?:le|les|tout|une s[ée]lection|le rayon))"
+    r"|\d+\s?€\s+(?:offerts?|en bon|cagnott|rembours)"
+    r"|(?:\d|deux|trois)\s+(?:jouets?\s+)?achet[ée]s?.{0,25}(?:offert|-\s?\d+\s?%|à\s?-?\s?\d+)"
+    r"|\d+\s?(?:e|ème|eme)\s+(?:jouet\s+)?(?:à\s?-?\s?\d+\s?%|offert)"
+    r"|rayon jouets?|sur (?:tous )?les jouets|sur tout le rayon|remise imm[ée]diate sur", re.I)
+
+CHAINS = ["E.Leclerc", "Leclerc", "Carrefour", "Auchan", "Intermarché", "Super U", "Hyper U", "Système U",
+          "Cora", "Géant", "Casino", "Monoprix", "Lidl", "Aldi", "Fnac", "Darty", "Cdiscount", "Amazon",
+          "King Jouet", "JouéClub", "La Grande Récré", "Toys R Us", "Smyths", "Cultura", "Boulanger",
+          "Picwic", "Maxi Toys", "Action", "LEGO"]
+
+
+def _plain(htm):
+    t = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", htm or "")
+    t = re.sub(r"<br\s*/?>|</p>|</li>", "\n", t, flags=re.I)
+    t = html.unescape(re.sub(r"<[^>]+>", " ", t))
+    return re.sub(r"[ \t]+", " ", t).strip()
+
+
+def _first(pattern, text, flags=re.I):
+    m = re.search(pattern, text, flags)
+    return m.group(0).strip(" .,;:-") if m else None
+
+
+def promo_rate(text):
+    """Remise équivalente en % (estimation) : 20 € tous les 50 € = 40 %, 2+1 offert = 33 %."""
+    m = re.search(r"(\d+)\s?€\s*(?:offerts?|en bons?(?: d.achat)?|cagnott\w*)?.{0,25}?(?:tous les|par tranche de|dès)\s*(\d+)\s?€", text, re.I)
+    if m and int(m.group(2)) > 0:
+        return round(int(m.group(1)) / int(m.group(2)) * 100)
+    m = re.search(r"(\d+)\s?%", text)
+    if m and 5 <= int(m.group(1)) <= 90:
+        return int(m.group(1))
+    m = re.search(r"(\d)\s+(?:jouets?\s+)?achet[ée]s?.{0,25}?(\d)\s?(?:e|ème|eme)\s+offert", text, re.I)
+    if m:
+        bought, nth = int(m.group(1)), int(m.group(2))
+        return round(100 / nth) if nth == bought + 1 else None
+    return None
+
+
+def promo_dept(text):
+    m = re.search(r"\((\d{2}|2A|2B|97\d)\)", text)
+    return m.group(1) if m else None
+
+
+def promo_chain(item, text):
+    for c in CHAINS:
+        if re.search(r"(?<![A-Za-zÀ-ÿ])" + re.escape(c) + r"(?![A-Za-zÀ-ÿ])", text, re.I):
+            return c
+    return item.get("merchant")
+
+
+def evaluate_promo(item, now=None):
+    title, desc = item["title"], _plain(item.get("desc", ""))
+    text = f"{title}\n{desc}"
+    if not PROMO_RE.search(title) and not PROMO_RE.search(desc[:400]):
+        return None
+    # Trop ancien : évite la rafale d'anciennes offres au premier passage
+    try:
+        pub = datetime.strptime(item.get("pubdate", ""), "%a, %d %b %Y %H:%M:%S %z")
+        if ((now or datetime.now(timezone.utc)) - pub).days > PROMO_MAX_AGE_DAYS:
+            return None
+    except ValueError:
+        pass
+    dept = promo_dept(title) or promo_dept(desc[:300])
+    local = bool(dept) or bool(re.search(r"magasins? participants?|\bmagasins? (?:de|d')\s*[A-ZÉ]", text, re.I))
+    if dept and PROMO_DEPTS and dept not in PROMO_DEPTS:
+        return None
+    rate = promo_rate(title) or promo_rate(desc[:600])
+    dates = _first(r"(?:du|valable du)\s+\d{1,2}(?:er)?\s*(?:/\d{1,2}|\s+[a-zéû]+)?(?:/\d{2,4})?\s+au\s+\d{1,2}(?:er)?\s*(?:/\d{1,2}|\s+[a-zéû]+)(?:/\d{2,4}|\s+\d{4})?", text) \
+        or _first(r"jusqu.(?:au|à)\s+(?:dimanche |samedi |lundi |mardi |mercredi |jeudi |vendredi )?\d{1,2}(?:er)?\s*(?:/\d{1,2}|\s+[a-zéû]+)(?:/\d{2,4}|\s+\d{4})?", text)
+    conds = []
+    if re.search(r"carte (?:club|pass|fid[ée]lit[ée]|leclerc|u\b|auchan|waaoh|adh[ée]rent)|club carrefour|fnac\s*\+|carte fnac|compte fid", text, re.I):
+        conds.append("💳 Carte de fidélité requise")
+    lim = _first(r"(?:limit[ée]e? à|dans la limite de|plafonn[ée]e? à|maximum de|max\.?)\s+[^.\n]{2,60}", text)
+    if lim:
+        conds.append(f"⚠️ {lim[0].upper()}{lim[1:]}")
+    if re.search(r"une (?:seule )?fois par (?:personne|foyer|carte|client)", text, re.I):
+        conds.append("👤 Une fois par personne / foyer")
+    code = _first(r"code(?: promo)?\s*:?\s*[«\"]?\s*([A-Z0-9]{4,20})", text, 0)
+    if code:
+        conds.append(f"🏷️ {code}")
+    if re.search(r"hors\s+(?:lego|licences?)", text, re.I):
+        conds.append("🧱 LEGO exclus ?")
+    elif re.search(r"\blego\b", text, re.I):
+        conds.append("🧱 LEGO mentionné dans l'offre")
+    if re.search(r"bons? d.achat|cagnott|en fid[ée]lit[ée]", text, re.I):
+        conds.append("🎟️ Remise en bon d'achat / cagnotte (à dépenser plus tard)")
+    return {"title": title, "link": item["link"], "chain": promo_chain(item, text), "rate": rate,
+            "dates": dates, "conds": conds, "local": local, "dept": dept,
+            "web": bool(re.search(r"en ligne|sur le site|\.com|\.fr\b|drive", text, re.I))}
+
+
+def format_promo(p):
+    head = "🎁 <b>PROMO JOUETS</b>" + (f" · <b>{esc(p['chain'])}</b>" if p.get("chain") else "")
+    lines = [head, esc(p["title"])]
+    if p.get("rate"):
+        lines.append(f"💰 ≈ <b>−{p['rate']} %</b> sur les jouets (avant tes calculs de revente)")
+    if p.get("dates"):
+        lines.append(f"📅 {esc(p['dates'])}")
+    where = f"📍 Local ({p['dept']})" if p.get("dept") else ("📍 Magasins participants" if p["local"] else "📍 National")
+    if p.get("web"):
+        where += " · en ligne possible"
+    lines.append(where)
+    lines += [esc(c) for c in p["conds"]]
+    lines.append("<i>Vérifie les conditions sur l'annonce avant d'acheter.</i>")
+    return "\n".join(lines)
+
+
+def run_promos(st, dry_run=False, feed_files=None):
+    """Envoie les nouvelles promos jouets. Renvoie (nb envoyées, lignes de rapport)."""
+    sent, report = 0, []
+    seen = set(st.setdefault("promo_ids", []))
+    sources = [(f, None) for f in feed_files] if feed_files else [(f, None) for f in PROMO_FEEDS]
+    for src, _ in sources:
+        try:
+            items = parse_feed(Path(src).read_bytes() if feed_files else fetch(src))
+            err = None
+        except Exception as e:
+            items, err = [], str(e)
+        report.append(f"{'✅' if not err else '❌'} promos jouets {src.replace('https://', '')} : "
+                      f"{len(items)} annonces" + (f" ({err[:80]})" if err else ""))
+        if not feed_files:
+            track_health(st, "promos " + src, err is None, err or "", dry_run)
+        for item in items:
+            if item["id"] in seen:
+                continue
+            seen.add(item["id"]); st["promo_ids"].append(item["id"])
+            p = evaluate_promo(item)
+            if not p:
+                continue
+            msg = format_promo(p)
+            print(msg, "\n")
+            if not dry_run:
+                send(msg, p["link"])
+            sent += 1
+    st["promo_ids"] = st["promo_ids"][-2000:]
+    return sent, report
+
+
 def run(dry_run=False, feed_files=None, status=False):
     watchlist = load_watchlist()
     st = load_state()
@@ -1055,6 +1211,14 @@ def run(dry_run=False, feed_files=None, status=False):
             if not dry_run:
                 send(msg, link)
             sent += 1
+    if os.getenv("PROMOS", "1") == "1":
+        promo_files = [f for f in (feed_files or []) if "promo" in Path(f).name]
+        if not feed_files or promo_files:
+            try:
+                n, rep = run_promos(st, dry_run, promo_files or None)
+                sent += n; report += rep
+            except Exception as e:
+                print(f"[!] promos jouets : {e}", file=sys.stderr)
     print("\n".join(report))
     if NEW_DEALS and not dry_run and WORKER_URL and SHARED_SECRET:
         try:

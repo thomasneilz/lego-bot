@@ -129,3 +129,17 @@ Ton stock n'est pas enregistré dans le dépôt (qui est public) : il est dans l
 - `WORKER_URL` : adresse du Worker (https://lego-bot.<nom>.workers.dev)
 - `SHARED_SECRET` : mot de passe partagé, identique à celui réglé dans Cloudflare
 Installation pas à pas : fichier CLOUDFLARE_INSTALLATION.txt (sur ton PC).
+
+
+## Alertes « PROMO JOUETS »
+En plus des deals LEGO, le bot surveille le groupe Jouets de Dealabs et t'envoie une alerte 🎁 quand une enseigne lance une offre générale sur les jouets (« 20 € offerts tous les 50 € », « 50 % en bon d'achat sur le rayon jouets », « 2 achetés = le 3e offert »…).
+
+L'alerte donne : l'enseigne, la remise équivalente en %, les dates, si c'est national ou local, et les conditions repérées (carte de fidélité, plafond, une fois par foyer, code promo, LEGO exclus, remise en bon d'achat).
+
+Réglages (variables d'environnement du workflow) :
+- `PROMOS` : `0` pour couper ces alertes.
+- `PROMO_DEPTS` : départements acceptés pour les offres locales (défaut `17,41`). Les offres nationales passent toujours.
+- `PROMO_FEEDS` : flux surveillés (défaut `https://www.dealabs.com/rss/groupe/jouets`).
+- `PROMO_MAX_AGE_DAYS` : âge maximum d'une annonce (défaut 3 jours), pour éviter une rafale d'anciennes offres.
+
+Test local : `python bot.py --dry-run --feed-file=sample_promo_feed.xml`
