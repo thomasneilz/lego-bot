@@ -138,7 +138,7 @@ L'alerte donne : l'enseigne, la remise équivalente en %, les dates, si c'est na
 
 Réglages (variables d'environnement du workflow) :
 - `PROMOS` : `0` pour couper ces alertes.
-- `PROMO_DEPTS` : départements acceptés pour les offres locales (défaut `17,41`). Les offres nationales passent toujours.
+- `PROMO_DEPTS` : départements acceptés pour les offres locales (défaut : 17 La Rochelle, Centre-Val de Loire 18-28-36-37-41-45, Île-de-France 75-77-78-91-92-93-94-95). Les offres nationales passent toujours.
 - `PROMO_FEEDS` : flux surveillés (défaut `https://www.dealabs.com/rss/groupe/jouets`).
 - `PROMO_MAX_AGE_DAYS` : âge maximum d'une annonce (défaut 3 jours), pour éviter une rafale d'anciennes offres.
 

@@ -20,7 +20,7 @@ Variables d'environnement :
   BRICKECONOMY_KEY  clé API BrickEconomy (optionnel) : ajoute la valeur neuf du set
   PROMOS            1 (défaut) = alertes « PROMO JOUETS » (offres des enseignes), 0 = désactivé
   PROMO_FEEDS       flux à surveiller pour ces offres (défaut : groupe Jouets de Dealabs)
-  PROMO_DEPTS       départements acceptés pour les offres locales, défaut "17,41"
+  PROMO_DEPTS       départements acceptés pour les offres locales (La Rochelle 17, Centre-Val de Loire, Île-de-France)
 
 Usage :
   python bot.py              # un passage (c'est ce que lance GitHub Actions)
@@ -1028,7 +1028,7 @@ def collect(feed_files=None, watchlist=None, st=None):
 
 PROMO_FEEDS = [f.strip() for f in os.getenv(
     "PROMO_FEEDS", "https://www.dealabs.com/rss/groupe/jouets").split(",") if f.strip()]
-PROMO_DEPTS = {d.strip() for d in os.getenv("PROMO_DEPTS", "17,41").split(",") if d.strip()}
+PROMO_DEPTS = {d.strip() for d in os.getenv("PROMO_DEPTS", "17,18,28,36,37,41,45,75,77,78,91,92,93,94,95").split(",") if d.strip()}
 PROMO_MAX_AGE_DAYS = int(os.getenv("PROMO_MAX_AGE_DAYS", "3"))
 
 PROMO_RE = re.compile(
